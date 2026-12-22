@@ -1,0 +1,152 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActive() {
+      return isSignedIn() && userDoc().isActive == true;
+    }
+
+    function hasRole(roles) {
+      return isActive() && userDoc().role in roles;
+    }
+
+    function hasPerm(perm) {
+      return isActive() && (
+        userDoc().role == 'superadmin' ||
+        perm in userDoc().permissions
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Users collection:
+    // Customers can NEVER change their own role, permissions, or walletBalance!
+    match /users/{userId} {
+      allow read: if isOwner(userId) || hasPerm('manage_customers') || hasPerm('manage_staff');
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'customer'
+        && request.resource.data.walletBalance == 0
+        && request.resource.data.permissions.size() == 0;
+      allow update: if (
+        isOwner(userId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.permissions == resource.data.permissions
+        && request.resource.data.walletBalance == resource.data.walletBalance
+        && request.resource.data.isActive == resource.data.isActive
+      ) || hasRole(['superadmin']);
+      allow delete: if false;
+    }
+
+    // Categories & Products: publicly readable, editable only by catalog managers
+    match /categories/{catId} {
+      allow read: if true;
+      allow write: if hasPerm('manage_catalog');
+    }
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if hasPerm('manage_catalog');
+    }
+
+    // Orders:
+    // Customers can read only their own orders.
+    // Riders can read only orders assigned to them.
+    // Admins/Order Managers can read/manage all orders.
+    match /orders/{orderId} {
+      allow read: if isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.assignedRiderId == request.auth.uid ||
+        hasPerm('manage_orders') ||
+        hasPerm('view_reports') ||
+        hasPerm('manage_packing')
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'Placed'
+        && request.resource.data.paymentStatus == 'Paid (Wallet)';
+      allow update: if hasPerm('manage_orders')
+        || hasPerm('manage_final_bill')
+        || hasPerm('issue_refunds')
+        || hasPerm('collect_cash_dues')
+        || (
+          isActive()
+          && resource.data.assignedRiderId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'adjustment', 'paymentStatus', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    // Manual UPI Top-Up Requests:
+    // Customers can only create Pending requests; cannot self-approve!
+    match /topUps/{topUpId} {
+      allow read: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        hasPerm('approve_topups') ||
+        hasPerm('manage_wallet')
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending'
+        && request.resource.data.amount >= 100;
+      allow update: if hasPerm('approve_topups');
+      allow delete: if false;
+    }
+
+    // Immutable Wallet Transaction Ledger (append-only, server/authorised admin)
+    match /walletTransactions/{txId} {
+      allow read: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        hasPerm('manage_wallet') ||
+        hasPerm('view_reports')
+      );
+      allow create: if hasPerm('approve_topups') || hasPerm('issue_refunds');
+      allow update, delete: if false;
+    }
+
+    // Mandi Purchases & Expenses
+    match /purchases/{purchaseId} {
+      allow read: if hasPerm('manage_purchases') || hasPerm('view_mandi_calc') || hasPerm('view_reports');
+      allow write: if hasPerm('manage_purchases');
+    }
+    match /expenses/{expId} {
+      allow read, write: if hasPerm('view_reports');
+    }
+
+    // Notifications
+    match /notifications/{notifId} {
+      allow read: if isSignedIn() && (
+        resource.data.targetUserId == request.auth.uid ||
+        (resource.data.targetUserId == 'ADMIN' && hasPerm('view_admin'))
+      );
+      allow update: if isSignedIn() && (
+        resource.data.targetUserId == request.auth.uid ||
+        (resource.data.targetUserId == 'ADMIN' && hasPerm('view_admin'))
+      );
+      allow create: if isSignedIn();
+      allow delete: if false;
+    }
+
+    // Immutable Audit Logs
+    match /auditLogs/{logId} {
+      allow read: if hasRole(['superadmin']) || hasPerm('manage_admins');
+      allow create: if isActive() && userDoc().role != 'customer';
+      allow update, delete: if false;
+    }
+
+    // App Settings
+    match /settings/{docId} {
+      allow read: if true;
+      allow write: if hasPerm('manage_settings');
+    }
+  }
+}
